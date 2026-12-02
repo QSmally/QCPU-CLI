@@ -6,7 +6,7 @@ const Bundle = @import("Bundle.zig");
 
 const Virtualiser = @This();
 
-bundle: *const Bundle,
+bundle: *Bundle,
 options: Options,
 start_timestamp: std.Io.Timestamp,
 
@@ -21,14 +21,14 @@ stats: Statistics = .{}, // TODO: timeline instead of stat counters
 l1i: AssociativeCache(8, 32, u16, Section.MachineInstr) = .init(.bkpt),
 l1d: AssociativeCache(16, 8, u16, u16) = .init(0),
 
-fn init(bundle: *const Bundle, options: Options) Virtualiser {
+fn init(bundle: *Bundle, options: Options) Virtualiser {
     return .{
         .bundle = bundle,
         .options = options,
         .start_timestamp = .now(bundle.io, .real) };
 }
 
-pub fn begin(bundle: *const Bundle, options: Options) !void {
+pub fn begin(bundle: *Bundle, options: Options) !void {
     var virtualiser = Virtualiser.init(bundle, options);
     errdefer virtualiser.dumpInterestingTrace() catch {};
 
@@ -116,7 +116,7 @@ fn runLoop(self: *Virtualiser) !void {
 
 fn singleStep(self: *Virtualiser) !void {
     const ip = self.ars.get(.ip);
-    const instr = self.fetchInstruction(ip);
+    const instr = try self.fetchInstruction(ip);
 
     switch (instr) {
         .bkpt => return error.Breakpoint,
@@ -139,9 +139,11 @@ fn AssociativeCache(
         valid: [lines]bool,
         address: [lines]AddressType,
 
-        const alignment: std.mem.Alignment = if (@typeInfo(ContentType) != .@"int")
-            ContentType.alignment else
-            .of(ContentType);
+        const alignment: std.mem.Alignment = switch (ContentType) {
+            Section.MachineInstr => .@"2",
+            u16 => .of(ContentType),
+            else => unreachable
+        };
 
         const bits = @ctz(line) + @ctz(alignment.toByteUnits());
         const offset_field = std.math.pow(AddressType, 2, bits) - 1;
@@ -195,7 +197,7 @@ fn AssociativeCache(
             return oldest_age_index;
         }
 
-        pub fn fetch(self: *CacheType, upper: anytype, context: anytype, address: AddressType) ContentType {
+        pub fn fetch(self: *CacheType, upper: anytype, context: anytype, address: AddressType) !ContentType {
             std.debug.assert(alignment.check(address));
 
             const page = address & line_field;
@@ -213,44 +215,42 @@ fn AssociativeCache(
             }
 
             const replacement = self.lru();
-            const new_content = upper(context, page, self.content[replacement]);
+            const new_content = try upper(context, page, self.content[replacement]);
 
-            return switch (new_content.mode) {
-                .cache => blk: {
-                    self.content[replacement] = new_content.result;
-                    self.valid[replacement] = true;
-                    self.address[replacement] = page;
-                    self.poke(replacement);
-                    break :blk self.content[replacement][offset];
-                },
-                .no_cache => new_content.result[offset]
-            };
+            if (new_content.cache) {
+                self.content[replacement] = new_content.result;
+                self.valid[replacement] = true;
+                self.address[replacement] = page;
+                self.poke(replacement);
+                return self.content[replacement][offset];
+            } else {
+                return new_content.result[offset];
+            }
         }
     };
 }
 
 fn MemoryResult(comptime T: type) type {
     return struct {
-        mode: enum { cache, no_cache },
+        cache: bool,
         result: T
     };
 }
 
-fn fetchInstruction(self: *Virtualiser, address: u16) Section.MachineInstr {
-    return self.l1i.fetch(loadInstructionMemory, self, address);
+fn fetchInstruction(self: *Virtualiser, address: u16) !Section.MachineInstr {
+    return try self.l1i.fetch(loadInstructionMemory, self, address);
 }
 
-fn loadInstructionMemory(self: *Virtualiser, address: u16, spill: anytype) MemoryResult(@TypeOf(spill)) {
+fn loadInstructionMemory(self: *Virtualiser, address: u16, spill: anytype) !MemoryResult(@TypeOf(spill)) {
     self.stats.l1i_miss += 1;
-    const physical_address = self.physicalAddressOf(address);
+    const tlb_entry = self.getTlbEntry(address);
     const len = @typeInfo(@TypeOf(spill)).@"array".len;
-    _ = physical_address;
-    _ = len;
-    return .{ .mode = .cache, .result = @splat(.bkpt) };
+    const result = try self.fetchMemory(Section.MachineInstr, len, tlb_entry.physical_address);
+    return .{ .cache = true, .result = result };
 }
 
-fn fetchDataByte(self: *Virtualiser, address: u16) u16 {
-    const data = self.l1d.fetch(loadDataMemory, self, address & ~1);
+fn fetchDataByte(self: *Virtualiser, address: u16) !u16 {
+    const data = try self.l1d.fetch(loadDataMemory, self, address & ~1);
     const byte = if (address & 1 == 0)
         (data & 0x00FF) else
         (data >> 8);
@@ -259,23 +259,45 @@ fn fetchDataByte(self: *Virtualiser, address: u16) u16 {
         (byte | 0xFF00);
 }
 
-fn fetchDataWord(self: *Virtualiser, address: u16) u16 {
+fn fetchDataWord(self: *Virtualiser, address: u16) !u16 {
     std.debug.assert(address & 1 == 0);
-    return self.l1d.fetch(loadDataMemory, self, address);
+    return try self.l1d.fetch(loadDataMemory, self, address);
 }
 
-fn loadDataMemory(self: *Virtualiser, address: u16, spill: anytype) MemoryResult(@TypeOf(spill)) {
+fn loadDataMemory(self: *Virtualiser, address: u16, spill: anytype) !MemoryResult(@TypeOf(spill)) {
     self.stats.l1d_miss += 1;
-    const physical_address = self.physicalAddressOf(address);
+    const tlb_entry = self.getTlbEntry(address);
     const len = @typeInfo(@TypeOf(spill)).@"array".len;
-    _ = physical_address;
-    _ = len;
-    return .{ .mode = .no_cache, .result = @splat(0) };
+    // if (dirty) setMemory(u16, len, ...);
+    const result = self.bundle.fetchMemory(u16, len, tlb_entry.physical_address);
+    return .{ .cache = tlb_entry.c, .result = result };
 }
 
-fn physicalAddressOf(self: *const Virtualiser, address: u16) u16 {
+fn fetchMemory(
+    self: *Virtualiser,
+    comptime T: type,
+    comptime len: usize,
+    physical_address: u16
+) ![len]T {
+    const virt_device,
+    const origin,
+    const size_bytes = try self.bundle.getVirtDevice(physical_address);
+
+    _ = virt_device;
+    _ = origin;
+    _ = size_bytes;
+    // return virt_device.fetch(T, len, physical_address - origin);
+    return @splat(.bkpt);
+}
+
+const TlbEntry = struct {
+    c: bool,
+    physical_address: u16
+};
+
+fn getTlbEntry(self: *const Virtualiser, address: u16) TlbEntry {
     _ = self;
-    return address;
+    return .{ .c = true, .physical_address = address };
 }
 
 const Interrupt = enum {
@@ -300,16 +322,17 @@ fn dumpInterestingTrace(self: *const Virtualiser) !void {
     try self.bundle.stderr.print("a crash occurred. ran {} cycles in {f}\n", .{ self.total_cycles, duration });
 
     try self.bundle.stderr.writeAll("\nData Registers\n");
-    try self.dumpRegisters(self.drs);
+    try self.dumpRegisters(.signed, self.drs);
 
     try self.bundle.stderr.writeAll("Address Registers\n");
-    try self.dumpRegisters(self.ars);
+    try self.dumpRegisters(.unsigned, self.ars);
 
     try self.bundle.stderr.writeAll("Control & Status Registers\n");
     try self.dumpStruct(self.csrs);
 
+    const tlb_entry = self.getTlbEntry(self.ars.get(.ip));
     const note = Section.Note {
-        .address = self.physicalAddressOf(self.ars.get(.ip)),
+        .address = tlb_entry.physical_address,
         .message = "problem occurred here" };
     try self.bundle.stderr.writeAll("\n");
     try self.bundle.dumpSectionTraceNear(note, self.bundle.stderr);
@@ -318,10 +341,11 @@ fn dumpInterestingTrace(self: *const Virtualiser) !void {
     try self.dumpStruct(self.stats);
 }
 
-fn dumpRegisters(self: *const Virtualiser, domain: anytype) !void {
-    for (std.meta.tags(@TypeOf(domain).Key)[1..]) |reg| {
-        try self.bundle.stderr.print("  {0s}: 0x{1X:0>4} 0b{1b:0>16} {1}\n", .{ @tagName(reg), domain.get(reg) });
-    }
+fn dumpRegisters(self: *const Virtualiser, signedness: std.lang.Signedness, domain: anytype) !void {
+    for (std.meta.tags(@TypeOf(domain).Key)[1..]) |reg| switch (signedness) {
+        .unsigned => try self.bundle.stderr.print("  {0s}: 0x{1X:0>4} 0b{1b:0>16} {1}\n", .{ @tagName(reg), domain.get(reg) }),
+        .signed => try self.bundle.stderr.print("  {0s}: 0x{1X:0>4} 0b{1b:0>16} {1} / {2}\n", .{ @tagName(reg), domain.get(reg), @as(i16, @bitCast(domain.get(reg))) })
+    };
 }
 
 fn dumpStruct(self: *const Virtualiser, ty: anytype) !void {

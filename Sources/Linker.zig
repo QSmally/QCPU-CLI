@@ -192,8 +192,9 @@ pub fn performLink(self: *Linker) LinkError!void {
 
     for (self.linked_sections.list.items) |*section| {
         for (section.content.list.items, 0..) |*mir, index| {
+            const token = section.tokens.items[index];
             const ip = section.origin + section.localAddressOf(.fromIndex(index));
-            try self.resolveBinaryInstr(mir, ip);
+            try self.resolveBinaryInstr(mir, token, ip);
         }
     }
 }
@@ -297,12 +298,13 @@ fn emitSectionBlock(self: *Linker, section: *Section, block: AsmSemanticAir.Bloc
     const pad: u32 = @intCast(base_address - section.nextAddress());
 
     if (pad > 0) {
-        try section.content.append(self.qcu.allocator, .{
-            .token = block.token,
-            .op = .{ .padding = pad } });
+        try section.content.append(self.qcu.allocator, .{ .op = .{ .padding = pad } });
+        try section.tokens.append(self.qcu.allocator, block.token);
+        std.debug.assert(section.content.list.items.len == section.tokens.items.len);
     }
 
     try section.content.ensureUnusedCapacity(self.qcu.allocator, block.content.len());
+    try section.tokens.ensureUnusedCapacity(self.qcu.allocator, block.content.len());
 
     for (block.content.list.items) |air| {
         if (air.op.bytes() < 1) {
@@ -316,9 +318,9 @@ fn emitSectionBlock(self: *Linker, section: *Section, block: AsmSemanticAir.Bloc
             return error.Break;
         }
 
-        section.content.appendAssumeCapacity(.{
-            .token = air.token,
-            .op = air.op });
+        section.content.appendAssumeCapacity(.{ .op = air.op });
+        section.tokens.appendAssumeCapacity(air.token);
+        std.debug.assert(section.content.list.items.len == section.tokens.items.len);
     }
 
     var iterator = block.references.iterator();
@@ -338,7 +340,12 @@ fn emitSectionBlock(self: *Linker, section: *Section, block: AsmSemanticAir.Bloc
     }
 }
 
-fn resolveBinaryInstr(self: *Linker, mir: *Section.Mir, ip: usize) !void {
+fn resolveBinaryInstr(
+    self: *Linker,
+    mir: *Section.Mir,
+    token: SourceFile.Token,
+    ip: u32
+) !void {
     switch (mir.op) {
         .instruction => |instr| switch (instr) {
             inline else => |operands| blk: {
@@ -355,23 +362,25 @@ fn resolveBinaryInstr(self: *Linker, mir: *Section.Mir, ip: usize) !void {
                 inline for (type_info.field_names, type_info.field_types) |id, Type| {
                     const operand = @field(operands, id);
                     const mask = @field(T, id ++ "_mask");
+                    const bits = @popCount(@as(u16, mask));
+                    const relative_ip: ?u32 = if (mir.op.instruction.isRelativeIp()) ip else null;
 
                     const result = switch (Type) {
                         Section.Register.DataRegister,
                         Section.Register.AddressRegister,
                         Section.Flag => @backingInt(operand),
-                        Section.LinkerAddress => addr: {
-                            const bits = @popCount(@as(u16, mask));
-                            const relative_ip: ?i32 = if (mir.op.instruction.isRelativeIp()) @intCast(ip) else null;
-                            const address = try self.resolveAddressConstraint(operand, relative_ip, instr.immAlignment(), bits, mir.token);
-                            break :addr address;
-                        },
-                        Section.LinkerIndex => addr: {
-                            const bits = @popCount(@as(u16, mask));
-                            const relative_ip: ?i32 = if (mir.op.instruction.isRelativeIp()) @intCast(ip) else null;
-                            const address = try self.resolveAddressConstraint(operand.address, relative_ip, instr.immAlignment(), bits, mir.token);
-                            break :addr address;
-                        },
+                        Section.LinkerAddress => try self.resolveAddressConstraint(
+                            operand,
+                            relative_ip,
+                            instr.immAlignment(),
+                            bits,
+                            token),
+                        Section.LinkerIndex => try self.resolveAddressConstraint(
+                            operand.address,
+                            relative_ip,
+                            instr.immAlignment(),
+                            bits,
+                            token),
                         else => comptime unreachable
                     };
                     mir.binary |= @intCast(maskedShift(@intCast(result), mask));
@@ -385,7 +394,12 @@ fn resolveBinaryInstr(self: *Linker, mir: *Section.Mir, ip: usize) !void {
             }
         },
         .data => |data| {
-            mir.binary = try self.resolveAddressConstraint(data.value, null, .@"1", data.bytes * 8, mir.token);
+            mir.binary = try self.resolveAddressConstraint(
+                data.value,
+                null,
+                .@"1",
+                data.bytes * 8,
+                token);
         },
         .padding,
         .ascii => {}
@@ -395,7 +409,7 @@ fn resolveBinaryInstr(self: *Linker, mir: *Section.Mir, ip: usize) !void {
 fn resolveAddressConstraint(
     self: *Linker,
     value: Section.LinkerAddress,
-    relative_address: ?i32,
+    relative_address: ?u32,
     alignment: std.mem.Alignment,
     bits: usize,
     token: SourceFile.Token
@@ -432,8 +446,8 @@ fn resolveAddressConstraint(
     const masked_dynamic_address: AsmCompute.ComputeTimeInt = @intCast(dynamic_address & value.bit_mask);
     var global_address = masked_dynamic_address + value.offset;
 
-    if (relative_address) |the_ip| {
-        global_address -= the_ip;
+    if (relative_address) |the_relative_address| {
+        global_address -= @intCast(the_relative_address);
     }
 
     check: switch (alignment) {

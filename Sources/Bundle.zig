@@ -51,7 +51,7 @@ pub fn createTarget(self: *Bundle, pwd: std.Io.Dir, root_file_path: []const u8) 
         self.stderr
     ) catch |err| switch (err) {
         error.FileNotFound => {
-            try self.stderr.print("error: {s}: file not found", .{ root_file_path });
+            try self.stderr.print("error: {s}: file not found\n", .{ root_file_path });
             return error.Break;
         },
         else => |the_err| return the_err
@@ -75,15 +75,15 @@ pub fn createTarget(self: *Bundle, pwd: std.Io.Dir, root_file_path: []const u8) 
 const VirtDevice = struct {
 
     pub const VTable = struct {
-        // read: *const fn (*anyopaque, u16) u16
+        fetch: *const fn (*anyopaque, u16) struct { Section.Mir, usize }
     };
 
     vtable: VTable,
     context: *anyopaque,
 
-    // fn emitError(self: *const Bridge, err: Error) !void {
-    //     try self.vtable.emitError(self.context, err);
-    // }
+    fn fetch(self: *const VirtDevice, physical_address: u16) struct { Section.Mir, usize } {
+        try self.vtable.fetch(self.context, physical_address);
+    }
 };
 
 const VirtBootDevice = struct {
@@ -91,20 +91,30 @@ const VirtBootDevice = struct {
     pub const bytes = 1024;
 
     const table = VirtDevice.VTable {
-
+        .fetch = fetch
     };
 
     pub fn virtDevice(self: *VirtBootDevice) VirtDevice {
         return .{ .vtable = table, .context = self };
     }
+
+    fn fetch(context: *anyopaque, physical_memory: u16) struct { Section.Mir, usize } {
+        const self: *VirtBootDevice = @alignCast(@ptrCast(context));
+        _ = self;
+        _ = physical_memory;
+        return .{ undefined, 0 };
+    }
 };
 
-const virt_boot_address = 0x0000;
+pub fn getVirtDevice(self: *Bundle, physical_address: u16) !struct { VirtDevice, u16, u16 } {
+    const virt_boot_address = 0x0000;
 
-pub fn getVirtDevice(self: *const Bundle, physical_address: u16) !VirtDevice {
     return switch (physical_address) {
-        virt_boot_address...(virt_boot_address + VirtBootDevice.bytes - 1) => self.virt_boot.virtDevice(),
-        // 0x0400...(0x0400 + VirtUartDevice.bytes - 1) => self.virt_uart0.virtDevice(),
+        virt_boot_address...(virt_boot_address + VirtBootDevice.bytes - 1) => .{
+            self.virt_boot.virtDevice(),
+            virt_boot_address,
+            VirtBootDevice.bytes },
+        // 0x0400...(0x0400 + VirtUartDevice.bytes - 1) => .{ self.virt_uart0.virtDevice(), 0x0400 },
         0x0400...0xFFFF => error.DeviceNotFound
     };
 }

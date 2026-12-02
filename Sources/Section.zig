@@ -15,6 +15,7 @@ origin: u32,
 linkinfo_token: SourceFile.Token,
 
 content: Mir.List = .empty,
+tokens: std.ArrayList(SourceFile.Token) = .empty,
 
 pub const List = indexable_list.IndexableList(Section);
 
@@ -27,6 +28,7 @@ pub fn init(identifier: []const u8, origin: u32, linkinfo_token: SourceFile.Toke
 
 pub fn deinit(self: *Section, allocator: std.mem.Allocator) void {
     self.content.deinit(allocator);
+    self.tokens.deinit(allocator);
 }
 
 pub fn nextAddress(self: *const Section) u32 {
@@ -100,7 +102,6 @@ pub fn dumpTrace(self: *const Section, writer: *std.Io.Writer) !void {
 
 pub const Mir = struct {
 
-    token: SourceFile.Token,
     op: Operation,
 
     binary: u32 = 0,
@@ -164,6 +165,10 @@ pub const Mir = struct {
             };
         }
     };
+
+    // pub fn byte(self: *const Mir, index: usize) u8 {
+    //     // byte at index
+    // }
 
     pub fn getAddress(self: *const Mir) u32 {
         return switch (self.op) {
@@ -298,6 +303,7 @@ pub const MachineInstr = union(enum) {
     lli_di: DI,
     lui_di: DI,
     lua_ai: AI,
+    lea_ai: AI,
     jmpl_i: I,
     jmprl_i: I,
     brh_ci: CI,
@@ -327,22 +333,35 @@ pub const MachineInstr = union(enum) {
     ssf,
     rsf,
 
-    pub const alignment: std.mem.Alignment = .@"2";
-
     pub const Tag = blk: {
-        @setEvalBranchQuota(5000);
+        @setEvalBranchQuota(10000);
 
         const CommonTagTy = u8;
         const type_info = @typeInfo(@typeInfo(MachineInstr).@"union".tag_type.?).@"enum";
 
-        var index = 0;
-        var names: [512][]const u8 = undefined;
-        var values: [512]CommonTagTy = undefined;
-
         const instr = type_info.field_names ++ .{
             // alias instructions
             "bkpt",
+            "clrc",
+            "test",
+            "neg",
+            "cmp",
+            "sneg",
+            "spos",
+            "snez",
+            "cut4",
+            "cut8",
+            "clr",
+            "clr8",
+            "not",
+            "not8",
+            "jmp",
+            "jmpd",
             "jmpr",
+            "ret",
+            "prfd",
+            "clri",
+            "prfi",
             // pseudo-instructions
             "i8",
             "i16",
@@ -357,6 +376,10 @@ pub const MachineInstr = union(enum) {
             "ascii"
         };
 
+        var index = 0;
+        var names: []const []const u8 = &.{};
+        var values: []const CommonTagTy = &.{};
+
         next: for (instr) |name| {
             const qualified_name = qualifiedInstrName(name);
 
@@ -365,16 +388,16 @@ pub const MachineInstr = union(enum) {
                     continue :next;
             }
 
-            names[index] = qualified_name;
-            values[index] = index;
+            names = names ++ .{ qualified_name };
+            values = values ++ .{ index };
             index += 1;
         }
 
         break :blk @Enum(
             CommonTagTy,
             type_info.mode,
-            names[0..index],
-            values[0..index]);
+            names,
+            values);
     };
 
     fn qualifiedInstrName(full_identifier: []const u8) []const u8 {
@@ -418,9 +441,10 @@ pub const MachineInstr = union(enum) {
             .bsr_ddi    => 0b01110_1_0000_000_000,
             .bsrs_ddi   => 0b01111_0_0000_000_000,
             .brr_ddi    => 0b01111_1_0000_000_000,
-            .lli_di     => 0b10010_00000000_000,
-            .lui_di     => 0b10011_00000000_000,
-            .lua_ai     => 0b10100_00000000_000,
+            .lli_di     => 0b10001_00000000_000,
+            .lui_di     => 0b10010_00000000_000,
+            .lua_ai     => 0b10011_00000000_000,
+            .lea_ai     => 0b10100_00000000_000,
             .jmpl_i     => 0b10101_00000000000,
             .jmprl_i    => 0b10110_00000000000,
             .brh_ci     => 0b10111_00000000_000,
@@ -462,6 +486,7 @@ pub const MachineInstr = union(enum) {
             .lua_ai => .fromByteUnits(256),
 
             // word and jump/branch instructions, aligned by 2
+            .lea_ai,
             .jmprl_i,
             .brh_ci,
             .brhl_ci,
@@ -473,23 +498,13 @@ pub const MachineInstr = union(enum) {
             .movew_md,
             .movew_pd => .@"2",
 
-            // if the immediate/index has an `rd` operand pointing to `ip`
-            inline else => |operands| blk: {
-                const T = @TypeOf(operands);
-
-                if (T == void or !@hasField(T, "rd") or @TypeOf(operands.rd) != Register.AddressRegister) {
-                    break :blk .@"1";
-                }
-
-                const is_imm = @hasField(T, "i") or @hasField(T, "x");
-                const is_ip = operands.rd == .ip;
-                break :blk if (is_imm and is_ip) .@"2" else .@"1";
-            }
+            else => .@"1"
         };
     }
 
     pub fn isRelativeIp(self: MachineInstr) bool {
         return switch (self) {
+            .lea_ai,
             .jmprl_i,
             .brh_ci,
             .brhl_ci => true,
@@ -683,9 +698,32 @@ pub const MachineInstr = union(enum) {
         rd: Register.AddressRegister,
         rs1: Register.DataRegister
     };
+
+    pub const CD = struct {
+        cc: Flag,
+        rd: Register.DataRegister
+    };
+
+    pub const CA = struct {
+        cc: Flag,
+        rd: Register.AddressRegister
+    };
+
+    pub const D = struct {
+        rs1: Register.DataRegister
+    };
+
+    pub const A = struct {
+        rs1: Register.AddressRegister
+    };
+
+    pub const X = struct {
+        x: LinkerIndex
+    };
 };
 
 pub const LinkerAddress = struct {
+
     dynamic: ?DynamicAddress,
     bit_mask: AsmCompute.ComputeTimeInt,
     offset: AsmCompute.ComputeTimeInt,
@@ -719,6 +757,15 @@ pub const LinkerAddress = struct {
                 try allocator.print("{s}{s}", .{ namespace, local_indicator });
         }
     };
+
+    pub const defaultBitMask = ~@as(AsmCompute.ComputeTimeInt, 0);
+
+    pub fn constant(integer: AsmCompute.ComputeTimeInt) LinkerAddress {
+        return .{
+            .dynamic = null,
+            .bit_mask = defaultBitMask,
+            .offset = integer };
+    }
 };
 
 pub const LinkerIndex = struct {

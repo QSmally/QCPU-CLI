@@ -339,7 +339,11 @@ fn analyseBodyInner(self: *AsmSemanticAir, body: []const AsmIr.Ir) AnalysisError
 
     while (cursor < body.len) {
         const ir = body[cursor];
-        log.debug("analyse[{}] {any}", .{ cursor, ir.ty });
+
+        log.debug("analyse[{}] {s} {s}", .{
+            cursor,
+            @tagName(ir.ty),
+            ir.token.location.slice(self.source_file.buffer) });
 
         switch (ir.ty) {
             .@"align" => try self.irAlign(ir),
@@ -1271,6 +1275,10 @@ fn instrSelection(
             if (try selection.matches(Section.MachineInstr.AI)) |op|
                 return .{ .instruction = .{ .lua_ai = op } };
         },
+        .lea => {
+            if (try selection.matches(Section.MachineInstr.AI)) |op|
+                return .{ .instruction = .{ .lea_ai = op } };
+        },
         .jmpl => {
             if (try selection.matches(Section.MachineInstr.I)) |op|
                 return .{ .instruction = .{ .jmpl_i = op } };
@@ -1377,9 +1385,93 @@ fn instrSelection(
             if (try selection.matches(void))
                 return .{ .instruction = .bkpt };
         },
+        .clrc => {
+            if (try selection.matches(Section.MachineInstr.CD)) |op|
+                return .{ .instruction = .{ .movec_cdd = .{ .cc = op.cc, .rd = op.rd, .rs1 = .zr } } };
+            if (try selection.matches(Section.MachineInstr.CA)) |op|
+                return .{ .instruction = .{ .movec_caa = .{ .cc = op.cc, .rd = op.rd, .rs1 = .zr } } };
+        },
+        .@"test" => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .sub_ddd = .{ .rd = .zr, .rs1 = op.rs1, .rs2 = .zr } } };
+            if (try selection.matches(Section.MachineInstr.A)) |op|
+                return .{ .instruction = .{ .sub_aaa = .{ .rd = .zr, .rs1 = op.rs1, .rs2 = .zr } } };
+        },
+        .neg => {
+            if (try selection.matches(Section.MachineInstr.DD)) |op|
+                return .{ .instruction = .{ .sub_ddd = .{ .rd = op.rd, .rs1 = .zr, .rs2 = op.rs1 } } };
+        },
+        .cmp => {
+            if (try selection.matches(Section.MachineInstr.DD)) |op|
+                return .{ .instruction = .{ .sub_ddd = .{ .rd = .zr, .rs1 = op.rd, .rs2 = op.rs1 } } };
+            if (try selection.matches(Section.MachineInstr.AA)) |op|
+                return .{ .instruction = .{ .sub_aaa = .{ .rd = .zr, .rs1 = op.rd, .rs2 = op.rs1 } } };
+        },
+        .sneg => {
+            if (try selection.matches(Section.MachineInstr.DD)) |op|
+                return .{ .instruction = .{ .slt_ddd = .{ .rd = op.rd, .rs1 = op.rs1, .rs2 = .zr } } };
+        },
+        .spos => {
+            if (try selection.matches(Section.MachineInstr.DD)) |op|
+                return .{ .instruction = .{ .slt_ddd = .{ .rd = op.rd, .rs1 = .zr, .rs2 = op.rs1 } } };
+        },
+        .snez => {
+            if (try selection.matches(Section.MachineInstr.DD)) |op|
+                return .{ .instruction = .{ .sltu_ddd = .{ .rd = op.rd, .rs1 = .zr, .rs2 = op.rs1 } } };
+        },
+        .cut4 => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .andiu_di = .{ .rd = op.rs1, .i = .constant(0x0F) } } };
+        },
+        .cut8 => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .andiu_di = .{ .rd = op.rs1, .i = .constant(0xFF) } } };
+        },
+        .clr => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .add_ddd = .{ .rd = op.rs1, .rs1 = .zr, .rs2 = .zr } } };
+        },
+        .clr8 => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .andiu_di = .{ .rd = op.rs1, .i = .constant(0x00) } } };
+        },
+        .not => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .xori_di = .{ .rd = op.rs1, .i = .constant(0xFF) } } };
+        },
+        .not8 => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .xoriu_di = .{ .rd = op.rs1, .i = .constant(0xFF) } } };
+        },
+        .jmp => {
+            if (try selection.matches(Section.MachineInstr.I)) |op|
+                return .{ .instruction = .{ .lua_ai = .{ .rd = .ip, .i = op.i } } };
+        },
+        .jmpd => {
+            if (try selection.matches(Section.MachineInstr.A)) |op|
+                return .{ .instruction = .{ .add_aad = .{ .rd = .ip, .rs1 = op.rs1, .rs2 = .zr } } };
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .add_aad = .{ .rd = .ip, .rs1 = .zr, .rs2 = op.rs1 } } };
+        },
         .jmpr => {
             if (try selection.matches(Section.MachineInstr.I)) |op|
-                return .{ .instruction = .{ .addi_ai = .{ .rd = .ip, .i = op.i } } };
+                return .{ .instruction = .{ .lea_ai = .{ .rd = .ip, .i = op.i } } };
+        },
+        .ret => {
+            if (try selection.matches(void))
+                return .{ .instruction = .{ .add_aad = .{ .rd = .ip, .rs1 = .zr, .rs2 = .rp } } };
+        },
+        .prfd => {
+            if (try selection.matches(Section.MachineInstr.X)) |op|
+                return .{ .instruction = .{ .move_dx = .{ .rd = .zr, .x = op.x } } };
+        },
+        .clri => {
+            if (try selection.matches(void))
+                return .{ .instruction = .{ .csrw_dii = .{ .r = .zr, .i = .constant(0xEA) } } }; // TODO
+        },
+        .prfi => {
+            if (try selection.matches(Section.MachineInstr.D)) |op|
+                return .{ .instruction = .{ .csrw_dii = .{ .r = op.rs1, .i = .constant(0xEA) } } }; // TODO
         },
 
         .i8 => {

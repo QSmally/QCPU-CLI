@@ -860,8 +860,7 @@ fn evaluateResultDepth(
                             .namespace = try result.scope.getNamespace(),
                             .label = result.label,
                         },
-                        // 0b11111111...
-                        .bit_mask = ~@as(ComputeTimeInt, 0),
+                        .bit_mask = Section.LinkerAddress.defaultBitMask,
                         .offset = 0 } } },
                 // Asserted by `traverseSymbolTree`
                 .define,

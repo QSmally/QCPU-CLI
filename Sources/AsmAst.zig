@@ -458,7 +458,7 @@ const AstGen = struct {
         const frame = self.createListFrame();
         defer self.popFrame(frame);
 
-        while (self.currentTag() != .eof) switch(self.currentTag()) {
+        while (self.currentTag() != .eof) switch (self.currentTag()) {
             .identifier,
             .instruction => {
                 try self.addError(error.RootInstruction, .{});

@@ -578,19 +578,14 @@ const IrGen = struct {
         return new_block_index;
     }
 
-    fn getCurrentBlock(self: *const IrGen) ?*Block {
+    fn getCurrentBlock(self: *const IrGen, ty: enum { section, header, any }) ?*Block {
         const index = self.block_index orelse return null;
-        return self.blocks.get(index);
-    }
-
-    fn getCurrentSection(self: *const IrGen) ?*Block {
-        const block = self.getCurrentBlock() orelse return null;
-        return if (block.ty == .section) block else null;
-    }
-
-    fn getCurrentHeader(self: *const IrGen) ?*Block {
-        const block = self.getCurrentBlock() orelse return null;
-        return if (block.ty == .header) block else null;
+        const block = self.blocks.get(index);
+        return switch (ty) {
+            .section => if (block.ty == .section) block else null,
+            .header => if (block.ty == .header) block else null,
+            .any => block
+        };
     }
 
     fn maybeEmitSentinelError(self: *IrGen, node: AsmAst.Node) !void {
@@ -620,7 +615,7 @@ const IrGen = struct {
     }
 
     fn maybeEmitNestedHeaderError(self: *IrGen, token: Token) !void {
-        if (self.getCurrentHeader()) |header_block| {
+        if (self.getCurrentBlock(.header)) |header_block| {
             try self.addError(error.Illegal, token, "{s} is illegal in header", .{ token.tag.fmt() });
             try self.addError(error.NoteDefinedHere, header_block.token, "{s} defined here", .{ header_block.token.tag.fmt() });
         }
@@ -662,7 +657,7 @@ const IrGen = struct {
 
         try iterator.expectEnd();
 
-        const existing_block = self.getCurrentSection() orelse {
+        const existing_block = self.getCurrentBlock(.section) orelse {
             try self.addError(error.Barrier, builtin.token, "@barrier must be defined after a section", .{});
             return;
         };
@@ -947,7 +942,7 @@ const IrGen = struct {
             .token = name_token,
             .ty = .{ .define = expr_node_index },
             .privacy = if (options.expose) .public else .private };
-        const scope: Scope = if (self.getCurrentHeader() != null) .local else .global;
+        const scope: Scope = if (self.getCurrentBlock(.header) != null) .local else .global;
         try self.addSymbol(name, .unique, scope, self.block_index, symbol);
     }
 
@@ -1080,7 +1075,7 @@ const IrGen = struct {
         const expr_node_index = try iterator.expectAny(builtin.token, "an expression") orelse return;
         try iterator.expectEnd();
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         try block.content.append(self.allocator, .{
             .token = builtin.token,
             .ty = .{ .@"align" = expr_node_index } });
@@ -1105,7 +1100,7 @@ const IrGen = struct {
             try self.maybeEmitSentinelError(message_node);
         }
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         try block.content.append(self.allocator, .{
             .token = builtin.token,
             .ty = .{ .err = arguments } });
@@ -1121,7 +1116,7 @@ const IrGen = struct {
         const expr_node_index = try iterator.expectAny(builtin.token, "an expression") orelse return error.Break;
         try iterator.expectEnd();
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         const index: Ir.List.Index = .at(block.content.len());
         const ty: Ir.Type = .{ .region = .{
             .expression = expr_node_index,
@@ -1141,7 +1136,7 @@ const IrGen = struct {
         const expr_node_index = try iterator.expectAny(builtin.token, "an expression") orelse return error.Break;
         try iterator.expectEnd();
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         const index: Ir.List.Index = .at(block.content.len());
         const ty: Ir.Type = .{ .@"if" = .{
             .expression = expr_node_index,
@@ -1160,7 +1155,7 @@ const IrGen = struct {
 
         try iterator.expectEnd();
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         const index: Ir.List.Index = .at(block.content.len());
         const ty: Ir.Type = .{ .@"else" = .{ .opaque_len = 0 } };
         try block.content.append(self.allocator, .{ .token = builtin.token, .ty = ty });
@@ -1212,7 +1207,7 @@ const IrGen = struct {
             else => unreachable
         };
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         try block.content.append(self.allocator, .{ .token = token, .ty = ty });
     }
 
@@ -1222,7 +1217,7 @@ const IrGen = struct {
         std.debug.assert(node.operands.rhs == AsmAst.untypedNull);
         std.debug.assert(self.block_index != null);
 
-        const block = self.getCurrentBlock().?;
+        const block = self.getCurrentBlock(.any).?;
         const token = self.tree.tokens.get(node.token);
         const identifier = self.source_file.slice(token);
 
